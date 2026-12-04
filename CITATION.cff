@@ -5,9 +5,10 @@ title: "KG-TransomicNet: Semantic–Quantitative Property Graph of PheKnowLator 
 authors:
   - family-names: "De Filippis"
     given-names: "Giovanni Maria"
-    # orcid: "https://orcid.org/0000-0000-0000-0000"
+    orcid: "https://orcid.org/0009-0002-8395-0724"
   - family-names: "Rinaldi"
     given-names: "Antonio Maria"
+    orcid: "https://orcid.org/0000-0001-7003-4781"
 version: "1.1.2"
 date-released: "2026-10-05"
 license: MIT
