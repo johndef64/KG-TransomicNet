@@ -2,7 +2,19 @@
 download_omics.py
 =================
 Download TCGA / TARGET multi-omic data files from the UCSC Xena GDC Hub
-(https://gdc-hub.s3.us-east-1.amazonaws.com/download/) into data/omics/.
+(https://gdc.xenahubs.net/download/) into data/omics/.
+
+The hub hostnames (gdc.xenahubs.net, pancanatlas.xenahubs.net) are the stable
+entry points of UCSC Xena. The direct S3 bucket URLs used up to v1.1.2
+(gdc-hub.s3..., tcga-pancan-atlas-hub.s3...) are no longer public and answer
+HTTP 403.
+
+A study x data-type pair that the hub does not publish (HTTP 404, e.g.
+methylation27 for most studies) is reported as "n/a" and is not an error. Any
+other failure (access denied, server or network error, interrupted transfer)
+is reported as "fail" and makes the script exit with status 1. Files are
+written to a temporary name and renamed only when complete, so an interrupted
+run never leaves a partial file that a later run would skip.
 
 Each study × data_type produces two files:
     {study}.{data_type}.tsv.gz   -- the matrix
@@ -91,7 +103,8 @@ DATA_TYPES_ALL = [
     "clinical", "survival",
 ]
 
-GDC_ROOT_URL = "https://gdc-hub.s3.us-east-1.amazonaws.com/download/"
+GDC_ROOT_URL = "https://gdc.xenahubs.net/download/"
+PANCAN_ROOT_URL = "https://pancanatlas.xenahubs.net/download/"
 
 PROBEMAP_URLS = [
     f"{GDC_ROOT_URL}gencode.v36.annotation.gtf.gene.probemap",
@@ -100,39 +113,49 @@ PROBEMAP_URLS = [
 ]
 
 PANCAN_URLS = [
-    "https://tcga-pancan-atlas-hub.s3.us-east-1.amazonaws.com/download/TCGASubtype.20170308.tsv.gz",
-    "https://tcga-pancan-atlas-hub.s3.us-east-1.amazonaws.com/download/TCGA_phenotype_denseDataOnlyDownload.tsv.gz",
+    f"{PANCAN_ROOT_URL}TCGASubtype.20170308.tsv.gz",
+    f"{PANCAN_ROOT_URL}TCGA_phenotype_denseDataOnlyDownload.tsv.gz",
 ]
 
 # ---------------------------------------------------------------------------
 # Download primitives
 # ---------------------------------------------------------------------------
 
-def _stream_download(url: str, dest: Path, chunk_size: int = 8192) -> bool:
-    """Download `url` to `dest`. Returns True on success, False if HTTP != 200."""
+def _stream_download(url: str, dest: Path, chunk_size: int = 1 << 20) -> bool:
+    """Download `url` to `dest`. Returns True on success, False otherwise.
+
+    The data go to `dest.part` and are renamed to `dest` only when the
+    transfer is complete, so a failed or interrupted download leaves no file.
+    """
+    tmp = dest.with_name(dest.name + ".part")
     try:
-        with requests.get(url, stream=True, timeout=30) as r:
+        with requests.get(url, stream=True, timeout=60) as r:
             if r.status_code != 200:
                 return False
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest, "wb") as fh:
+            with open(tmp, "wb") as fh:
                 for chunk in r.iter_content(chunk_size=chunk_size):
                     fh.write(chunk)
+        tmp.replace(dest)
         return True
-    except requests.exceptions.RequestException:
+    except (requests.exceptions.RequestException, OSError):
+        if tmp.exists():
+            tmp.unlink()
         return False
 
 
 def download_study(study: str, data_types: list, force: bool = False) -> dict:
     """
     Download all requested data types for one study into data/omics/{study}/.
-    Returns a summary dict {downloaded: [...], missing: [...], skipped: [...]}.
+    Returns a summary dict {downloaded, skipped, unavailable, failed}: lists of
+    data types. "unavailable" = not published on the hub (HTTP 404);
+    "failed" = any other error.
     """
     out_dir = OMICS_DIR / study
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'='*60}\nStudy: {study}\n{'='*60}")
-    summary = {"downloaded": [], "missing": [], "skipped": []}
+    summary = {"downloaded": [], "skipped": [], "unavailable": [], "failed": []}
 
     for dt in data_types:
         data_url     = f"{GDC_ROOT_URL}{study}.{dt}.tsv.gz"
@@ -147,22 +170,26 @@ def download_study(study: str, data_types: list, force: bool = False) -> dict:
 
         # HEAD probe -- many study/data-type combinations don't exist on the hub
         try:
-            head = requests.head(data_url, timeout=10)
+            head = requests.head(data_url, timeout=30, allow_redirects=True)
         except requests.exceptions.RequestException as e:
             print(f"  [fail] {dt}  ({e})")
-            summary["missing"].append(dt)
+            summary["failed"].append(dt)
             continue
 
+        if head.status_code == 404:
+            print(f"  [n/a ] {dt}  (not published on the hub)")
+            summary["unavailable"].append(dt)
+            continue
         if head.status_code != 200:
-            print(f"  [miss] {dt}  (HTTP {head.status_code})")
-            summary["missing"].append(dt)
+            print(f"  [fail] {dt}  (HTTP {head.status_code})")
+            summary["failed"].append(dt)
             continue
 
         print(f"  [get ] {dt} ...", end=" ", flush=True)
         ok = _stream_download(data_url, data_file)
         if not ok:
             print("failed")
-            summary["missing"].append(dt)
+            summary["failed"].append(dt)
             continue
         _stream_download(metadata_url, meta_file)  # best-effort
         size_mb = data_file.stat().st_size / 1e6
@@ -172,13 +199,15 @@ def download_study(study: str, data_types: list, force: bool = False) -> dict:
     print(
         f"  -> downloaded={len(summary['downloaded'])} "
         f"skipped={len(summary['skipped'])} "
-        f"missing={len(summary['missing'])}"
+        f"n/a={len(summary['unavailable'])} "
+        f"failed={len(summary['failed'])}"
     )
     return summary
 
 
-def download_url_list(urls: list, out_dir: Path, label: str, force: bool = False):
-    """Download a flat list of URLs into out_dir."""
+def download_url_list(urls: list, out_dir: Path, label: str, force: bool = False) -> int:
+    """Download a flat list of URLs into out_dir. Returns the number of failures."""
+    failed = 0
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n{'='*60}\n{label}\n{'='*60}")
     for url in urls:
@@ -190,6 +219,8 @@ def download_url_list(urls: list, out_dir: Path, label: str, force: bool = False
         print(f"  [get ] {name} ...", end=" ", flush=True)
         ok = _stream_download(url, dest)
         print("ok" if ok else "failed")
+        failed += 0 if ok else 1
+    return failed
 
 
 # ---------------------------------------------------------------------------
@@ -272,24 +303,27 @@ def main():
     print(f"output root   : {OMICS_DIR}")
     print("=" * 60)
 
-    overall = {"downloaded": 0, "skipped": 0, "missing": 0}
+    overall = {"downloaded": 0, "skipped": 0, "unavailable": 0, "failed": 0}
     for study in studies:
         s = download_study(study, args.data_types, force=args.force)
-        overall["downloaded"] += len(s["downloaded"])
-        overall["skipped"]    += len(s["skipped"])
-        overall["missing"]    += len(s["missing"])
+        for k in overall:
+            overall[k] += len(s[k])
 
     if args.include_probemaps:
-        download_url_list(PROBEMAP_URLS, MAPS_DIR, "Probemap files", force=args.force)
+        overall["failed"] += download_url_list(PROBEMAP_URLS, MAPS_DIR, "Probemap files", force=args.force)
     if args.include_pancan:
-        download_url_list(PANCAN_URLS, PANCAN_DIR, "PanCan auxiliary files", force=args.force)
+        overall["failed"] += download_url_list(PANCAN_URLS, PANCAN_DIR, "PanCan auxiliary files", force=args.force)
 
+    status = "FAIL" if overall["failed"] else "OK"
     print("\n" + "=" * 60)
-    print(f"[OK] download_omics finished. "
+    print(f"[{status}] download_omics finished. "
           f"downloaded={overall['downloaded']}  "
           f"skipped={overall['skipped']}  "
-          f"missing={overall['missing']}")
+          f"n/a={overall['unavailable']}  "
+          f"failed={overall['failed']}")
     print("=" * 60)
+    if overall["failed"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

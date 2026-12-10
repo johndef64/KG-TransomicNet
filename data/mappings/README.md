@@ -9,7 +9,7 @@ All consumers go through `scripts/build_omics_collections.py:load_mappings()`,
 which automatically:
 
 * unzips a `*.tsv.zip` archive on first use if the `.tsv` is not present;
-* downloads probemap files from the [GDC Xena hub](https://gdc-hub.s3.us-east-1.amazonaws.com/download/) if they are missing.
+* downloads probemap files from the [GDC Xena hub](https://gdc.xenahubs.net/download/) if they are missing.
 
 So the typical user only needs `git pull` + run the build script.
 
@@ -160,7 +160,7 @@ For every required mapping `fname` under `data/mappings/`:
 1. If `data/mappings/fname` exists → use it.
 2. Else if `data/mappings/fname.zip` exists → unzip in place, use the result.
 3. Else if `fname` is a known GDC probemap → download from
-   `https://gdc-hub.s3.us-east-1.amazonaws.com/download/<fname>`.
+   `https://gdc.xenahubs.net/download/<fname>`.
 4. Else → log a WARNING and continue (the missing mapping is treated as
    optional unless `biomart_genes` is missing, in which case the build
    aborts with a clear error message pointing back to this README).
